@@ -2,17 +2,17 @@ import 'package:flutter/material.dart';
 import 'package:flutter_screenutil/flutter_screenutil.dart';
 import 'package:get/get.dart';
 
+import '../../../../app/routes/app_routes.dart';
 import '../../../../core/constants/app_strings.dart';
+import '../../../../core/services/security_watchdog_service.dart';
 import '../../../../core/theme/app_colors.dart';
 import '../../../../core/theme/app_spacing.dart';
 import '../../../../core/theme/app_typography.dart';
 import '../../../../core/widgets/app_primary_button.dart';
 import '../../../../core/widgets/exam_connectivity_snackbar_listener.dart';
-import '../../../../app/routes/app_routes.dart';
 import '../../../../shared/domain/enums/exam_enums.dart';
-import '../../../security_gate/domain/usecases/start_security_watchdog_usecase.dart';
-import '../../../../core/services/security_watchdog_service.dart';
 import '../../../exam_session/presentation/controllers/exam_session_controller.dart';
+import '../../../security_gate/domain/usecases/start_security_watchdog_usecase.dart';
 import '../controllers/mcq_exam_controller.dart';
 import '../widgets/mcq_exam_header.dart';
 import '../widgets/mcq_question_body.dart';
@@ -39,6 +39,9 @@ class _McqExamPageState extends State<McqExamPage> {
       if (sessionController.examSession.value == null && sessionId.isNotEmpty) {
         await sessionController.startSession(sessionId);
       }
+      if (sessionController.currentExam.value == null) {
+        await sessionController.loadCurrentExam();
+      }
       final examSessionId =
           sessionController.examSession.value?.sessionId ?? sessionId;
       if (examSessionId.isNotEmpty) {
@@ -54,53 +57,69 @@ class _McqExamPageState extends State<McqExamPage> {
         canPop: false,
         child: Scaffold(
           backgroundColor: AppColors.background,
-          body: Column(
-            children: [
-              Obx(() {
-                final timer = sessionController.timer.value;
-                final question = controller.currentQuestion;
-                return McqExamHeader(
-                  questionIndex: question?.index ?? 0,
-                  questionTotal: question?.total ?? 0,
-                  formattedTimer: timer?.formatted ?? '--:--',
-                );
-              }),
-              Expanded(
-                child: Obx(() {
-                  if (controller.isLoading.value) {
-                    return const Center(child: CircularProgressIndicator());
-                  }
+          body: Obx(() {
+            if (!sessionController.canAccessQuestions.value) {
+              return Center(
+                child: Padding(
+                  padding: EdgeInsets.symmetric(horizontal: AppSpacing.md.w),
+                  child: Text(
+                    AppStrings.cannotAccessQuestions,
+                    textAlign: TextAlign.center,
+                    style: AppTypography.bodyMedium,
+                  ),
+                ),
+              );
+            }
 
+            return Column(
+              children: [
+                Obx(() {
+                  final timer = sessionController.timer.value;
                   final question = controller.currentQuestion;
-                  if (question == null) {
-                    return Center(
-                      child: Padding(
-                        padding: EdgeInsets.symmetric(
-                          horizontal: AppSpacing.md.w,
-                        ),
-                        child: Text(
-                          controller.errorMessage.value ??
-                              AppStrings.noQuestionsAvailable,
-                          textAlign: TextAlign.center,
-                          style: AppTypography.bodyMedium,
-                        ),
-                      ),
-                    );
-                  }
-
-                  return McqQuestionBody(
-                    question: question,
-                    selectedOptionId: controller.selectedOptionId.value,
-                    onSelectOption: controller.selectOption,
+                  return McqExamHeader(
+                    questionIndex: question?.index ?? 0,
+                    questionTotal: question?.total ?? 0,
+                    formattedTimer: timer?.formatted ?? '--:--',
                   );
                 }),
-              ),
-              _McqNavigationBar(
-                controller: controller,
-                onFinished: _onMcqFinished,
-              ),
-            ],
-          ),
+                Expanded(
+                  child: Obx(() {
+                    if (controller.isLoading.value) {
+                      return const Center(child: CircularProgressIndicator());
+                    }
+
+                    final question = controller.currentQuestion;
+                    if (question == null) {
+                      return Center(
+                        child: Padding(
+                          padding: EdgeInsets.symmetric(
+                            horizontal: AppSpacing.md.w,
+                          ),
+                          child: Text(
+                            controller.errorMessage.value ??
+                                AppStrings.noQuestionsAvailable,
+                            textAlign: TextAlign.center,
+                            style: AppTypography.bodyMedium,
+                          ),
+                        ),
+                      );
+                    }
+
+                    return McqQuestionBody(
+                      question: question,
+                      selectedOptionId: controller.selectedOptionId.value,
+                      onSelectOption: controller.selectOption,
+                    );
+                  }),
+                ),
+                _McqNavigationBar(
+                  controller: controller,
+                  canSubmit: sessionController.canSubmitExam.value,
+                  onFinished: _onMcqFinished,
+                ),
+              ],
+            );
+          }),
         ),
       ),
     );
@@ -108,27 +127,47 @@ class _McqExamPageState extends State<McqExamPage> {
 
   Future<void> _onMcqFinished() async {
     await controller.submitCurrentAnswer(advance: false);
-    sessionController.advanceToWrittenPhase();
+    final nextRoute =
+        sessionController.completePhaseAndGetNextRoute(ExamPhase.mcq);
     final watchdog = Get.find<StartSecurityWatchdogUseCase>();
     await watchdog(
       policy: SecurityPolicy(
         requireAirplaneMode: true,
-        monitoredPhases: [ExamPhase.mcq, ExamPhase.written],
+        monitoredPhases: [
+          ExamPhase.mcq,
+          ExamPhase.fillBlank,
+          ExamPhase.written,
+        ],
       ),
-      phase: ExamPhase.written,
+      phase: sessionController.currentPhase.value,
       sessionId: sessionController.examSession.value?.sessionId,
     );
-    Get.offNamed(AppRoutes.writtenExam);
+    if (nextRoute == AppRoutes.finishExam) {
+      await sessionController.finishExam();
+      Get.offAllNamed(
+        AppRoutes.finishExam,
+        arguments: <String, dynamic>{
+          'examName':
+              sessionController.currentExam.value?.examName ??
+                  AppStrings.finishExamDefaultName,
+          'submittedAt': DateTime.now(),
+        },
+      );
+      return;
+    }
+    Get.offNamed(nextRoute);
   }
 }
 
 class _McqNavigationBar extends StatelessWidget {
   const _McqNavigationBar({
     required this.controller,
+    required this.canSubmit,
     required this.onFinished,
   });
 
   final McqExamController controller;
+  final bool canSubmit;
   final VoidCallback onFinished;
 
   @override
@@ -154,7 +193,7 @@ class _McqNavigationBar extends StatelessWidget {
         return AppPrimaryButton(
           label: isLast ? AppStrings.finishMcq : AppStrings.nextQuestion,
           isLoading: submitting,
-          onPressed: !hasSelection || submitting
+          onPressed: !hasSelection || submitting || (isLast && !canSubmit)
               ? null
               : () async {
                   if (isLast) {
